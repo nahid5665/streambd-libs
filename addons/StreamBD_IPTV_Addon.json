@@ -68,7 +68,7 @@
   {
     "id": "movielinkbd",
     "name": "MovieLinkBD",
-    "url": "https://cdn.jsdelivr.net/gh/nahid5665/streambd-libs@main/addons/movielinkbd.js",
+    "url": "https://cdn.jsdelivr.net/gh/nahid5665/streambd-libs@v1/addons/movielinkbd.js",
     "enabled": true
   },
   {
