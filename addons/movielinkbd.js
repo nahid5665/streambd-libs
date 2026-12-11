@@ -187,6 +187,15 @@
     return /^\/(series|drama|anime|tv|show)\//i.test(href);
   }
 
+  function relevanceOf(cardTitle, want) {
+    const wantTokens = norm(want).split(" ").filter(Boolean);
+    if (!wantTokens.length) return 0;
+    const have = new Set(norm(cardTitle).split(" ").filter(Boolean));
+    let hit = 0;
+    for (const w of wantTokens) if (have.has(w)) hit++;
+    return hit / wantTokens.length;
+  }
+
   function scoreCard(card, want, type, year, season) {
     const t = norm(card.title);
     const w = norm(want);
@@ -202,17 +211,14 @@
     if (t === w) score += 120;
     else if (w && (t.indexOf(w) !== -1 || w.indexOf(t) !== -1)) score += 55;
     else {
-      const wt = w.split(" ").filter(Boolean);
-      const tt = new Set(t.split(" ").filter(Boolean));
-      let hit = 0;
-      for (const x of wt) if (tt.has(x)) hit++;
-      if (wt.length) score += Math.round((hit / wt.length) * 45);
+      score += Math.round(relevanceOf(card.title, want) * 45);
     }
 
     if (year) {
-      const y = yearOf(card.title);
-      if (y === year) score += 25;
-      else if (y && Math.abs(y - year) === 1) score += 8;
+      const y = card.year || yearOf(card.title);
+      if (y === year) score += 40;
+      else if (y && Math.abs(y - year) === 1) score += 10;
+      else if (y && Math.abs(y - year) >= 3) score -= 50;
     }
 
     if (String(type).toLowerCase() !== "movie" && season) {
@@ -247,6 +253,87 @@
       if (all.length) break;
     }
     return all;
+  }
+
+  // The site's own autocomplete uses this shard key: the first two letters of
+  // the last word (>=2 chars) of the normalized query.
+  function shardKey(query) {
+    const n = norm(query);
+    if (n.length < 2) return "";
+    const parts = n.split(" ").filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (parts[i].length >= 2) return parts[i].slice(0, 2);
+    }
+    return n.replace(/ /g, "").slice(0, 2);
+  }
+
+  // JSON catalogue API: [title, slug, poster, type, year, flag].
+  // Independent of search-page markup, so it survives HTML redesigns.
+  async function suggestSearch(base, query) {
+    const k = shardKey(query);
+    if (!k) return [];
+    try {
+      const r = await fetchText(
+        base + "/api/search-suggest-live.php?k=" + encodeURIComponent(k),
+        base + "/",
+        { Accept: "application/json" }
+      );
+      if (!r.ok || !r.text) return [];
+      const rows = JSON.parse(r.text);
+      if (!Array.isArray(rows)) return [];
+      const out = [];
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        const slug = String(row[1] || "").trim();
+        let kind = String(row[3] || "movie").trim().toLowerCase();
+        if (!/^(movie|series|drama|anime|download18plus)$/.test(kind)) kind = "movie";
+        if (!slug) continue;
+        out.push({
+          href: "/" + kind + "/" + slug,
+          title: String(row[0] || "").trim(),
+          year: parseInt(row[4], 10) || 0,
+        });
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  // Prefer the JSON API; fall back to scraping search pages only if it yields
+  // nothing useful. Returns a de-duplicated candidate list.
+  async function gatherCandidates(base, query, type, year, season, wantTitle) {
+    let list = await suggestSearch(base, query);
+
+    function bestOf(arr) {
+      let b = null;
+      let bs = -Infinity;
+      for (const c of arr) {
+        const s = scoreCard(c, wantTitle, type, year, season);
+        if (s > bs) {
+          bs = s;
+          b = c;
+        }
+      }
+      return { best: b, score: bs };
+    }
+
+    if (list.length) {
+      const j = bestOf(list);
+      if (j.best && j.score >= 60 && relevanceOf(j.best.title, wantTitle) >= 0.6) {
+        return list;
+      }
+    }
+
+    const html = await searchSite(base, query);
+    list = list.concat(html);
+
+    const seen = new Set();
+    return list.filter(function (c) {
+      if (!c.href || seen.has(c.href)) return false;
+      seen.add(c.href);
+      return true;
+    });
   }
 
   // ------------------------------------------------------------------ player
@@ -372,7 +459,7 @@
 
       let candidates = [];
       for (const q of queries) {
-        candidates = await searchSite(base, q);
+        candidates = await gatherCandidates(base, q, type, year, season, title);
         if (candidates.length) break;
       }
       console.log("[" + PROVIDER + "] candidates: " + candidates.length);
@@ -399,12 +486,8 @@
 
       // Guard against "no results" pages that echo the whole catalogue: the
       // winning card must actually share most of the requested title words.
-      const wantTokens = norm(title).split(" ").filter(Boolean);
-      const bestTokens = new Set(norm(best.title).split(" ").filter(Boolean));
-      let hits = 0;
-      for (const w of wantTokens) if (bestTokens.has(w)) hits++;
-      const relevance = wantTokens.length ? hits / wantTokens.length : 0;
-      if (bestScore < 40 || (relevance < 0.5 && bestScore < 100)) {
+      const relevance = relevanceOf(best.title, title);
+      if (bestScore < 40 || relevance < 0.5) {
         console.log("[" + PROVIDER + "] no relevant match (relevance=" + relevance.toFixed(2) + ")");
         return [];
       }
