@@ -415,24 +415,59 @@
     }
   }
 
-  async function qualityOfMaster(masterUrl) {
+  // Some titles have a valid master but every variant answers
+  // "502 #EXT-X-ERROR:head 404" because the upstream file is gone. A player
+  // then plays ~1s and stops. Verify the whole ladder before offering HLS.
+  async function probeHls(masterUrl) {
     try {
       const r = await fetchText(masterUrl);
-      if (!r.ok) return "";
-      const heights = [];
-      const re = /RESOLUTION=(\d+)x(\d+)/gi;
-      let m;
-      while ((m = re.exec(r.text)) !== null) heights.push(parseInt(m[2], 10));
-      if (!heights.length) return "";
-      const best = Math.max.apply(null, heights);
-      if (best >= 2160) return "2160p";
-      if (best >= 1440) return "1440p";
-      if (best >= 1080) return "1080p";
-      if (best >= 720) return "720p";
-      if (best >= 480) return "480p";
-      return best + "p";
+      if (!r.ok || !/#EXTM3U/i.test(r.text)) return { ok: false, quality: "" };
+
+      const lines = r.text.split(/\r?\n/);
+      if (!lines.some(function (l) { return l.indexOf("#EXT-X-STREAM-INF") === 0; })) {
+        // Already a media playlist.
+        const segs = lines.filter(function (l) { return l.indexOf("#EXTINF") === 0; }).length;
+        const err = /#EXT-X-ERROR/i.test(r.text);
+        return { ok: segs > 0 && !err, quality: "" };
+      }
+
+      const variants = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf("#EXT-X-STREAM-INF") !== 0) continue;
+        let j = i + 1;
+        while (j < lines.length && (lines[j].indexOf("#") === 0 || !lines[j].trim())) j++;
+        if (!lines[j]) continue;
+        const hm = lines[i].match(/RESOLUTION=(\d+)x(\d+)/i);
+        variants.push({
+          url: new URL(lines[j], masterUrl).href,
+          height: hm ? parseInt(hm[2], 10) : 0,
+        });
+      }
+      if (!variants.length) return { ok: false, quality: "" };
+
+      let allHealthy = true;
+      let best = 0;
+      for (const v of variants) {
+        try {
+          const vr = await fetchText(v.url);
+          const healthy = vr.ok && /#EXTINF/i.test(vr.text) && !/#EXT-X-ERROR/i.test(vr.text);
+          if (!healthy) allHealthy = false;
+          else if (v.height > best) best = v.height;
+        } catch (_) {
+          allHealthy = false;
+        }
+      }
+
+      let q = "";
+      if (best >= 2160) q = "2160p";
+      else if (best >= 1440) q = "1440p";
+      else if (best >= 1080) q = "1080p";
+      else if (best >= 720) q = "720p";
+      else if (best >= 480) q = "480p";
+
+      return { ok: allHealthy, quality: q, variants: variants.length };
     } catch (_) {
-      return "";
+      return { ok: false, quality: "" };
     }
   }
 
@@ -587,15 +622,30 @@
       const master = (chosen && chosen.master) || cfg.master || "";
       const mp4 = (chosen && chosen.mp4) || cfg.mp4 || "";
 
-      const q = master ? await qualityOfMaster(master) : "";
+      // Probe both arms in parallel: HLS must play end-to-end, MP4 must exist.
+      const hls = master ? await probeHls(master) : { ok: false, quality: "" };
+      const mp4Alive = mp4 ? await probeMp4(mp4) : false;
+
+      const q = hls.quality;
       const hlsQuality = q ? q + " HLS" : "Auto HLS";
       const mp4Quality = q ? q + " MP4" : "Direct MP4";
 
-      if (master) push(master, hlsQuality, isMovie ? "HLS" : "Episode HLS", "hls");
-      if (mp4 && (await probeMp4(mp4))) {
+      // MP4 first: it is one progressive file (full duration, seekable) and is
+      // far more forgiving than the tokenised fMP4 HLS when the backend flaps.
+      if (mp4Alive) {
         push(mp4, mp4Quality, isMovie ? "Direct MP4" : "Episode MP4", "direct");
       } else if (mp4) {
         console.log("[" + PROVIDER + "] direct MP4 is dead, skipped");
+      }
+
+      if (master && hls.ok) {
+        push(master, hlsQuality, isMovie ? "HLS" : "Episode HLS", "hls");
+      } else if (master) {
+        console.log("[" + PROVIDER + "] HLS broken (variant 404/502), skipped");
+      }
+
+      if (!streams.length) {
+        console.log("[" + PROVIDER + "] no playable source for this title (upstream files deleted)");
       }
 
       console.log("[" + PROVIDER + "] streams: " + streams.length);
