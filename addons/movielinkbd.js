@@ -42,6 +42,8 @@
   ];
 
   let _baseCache = null;
+  let _baseCacheAt = 0;
+  const BASE_TTL_MS = 30 * 60 * 1000; // re-discover the rotating mirror every 30 min
 
   // ------------------------------------------------------------------ utils
 
@@ -116,8 +118,8 @@
     return out;
   }
 
-  async function resolveBase() {
-    if (_baseCache) return _baseCache;
+  async function resolveBase(force) {
+    if (!force && _baseCache && Date.now() - _baseCacheAt < BASE_TTL_MS) return _baseCache;
 
     const candidates = await listTvBases();
     for (const base of candidates) {
@@ -129,12 +131,14 @@
           (/movie-card/i.test(probe.text) || /class\s*=\s*["'][^"']*\btitle\b/i.test(probe.text))
         ) {
           _baseCache = base;
+          _baseCacheAt = Date.now();
           return base;
         }
       } catch (_) {}
     }
     // Nothing verified; try the first candidate anyway (may still work).
     _baseCache = candidates[0] || FALLBACK_BASES[0];
+    _baseCacheAt = Date.now();
     return _baseCache;
   }
 
@@ -434,7 +438,7 @@
 
   // ------------------------------------------------------------------ main
 
-  module.exports = async function (type, tmdbId, season, episode) {
+  module.exports = async function (type, tmdbId, season, episode, _retry) {
     const isMovie = String(type).toLowerCase() === "movie";
     try {
       console.log("[" + PROVIDER + "] resolving " + type + " tmdb=" + tmdbId + " S=" + season + " E=" + episode);
@@ -463,7 +467,14 @@
         if (candidates.length) break;
       }
       console.log("[" + PROVIDER + "] candidates: " + candidates.length);
-      if (!candidates.length) return [];
+      if (!candidates.length) {
+        // A rotated/dead mirror is the most likely cause; refresh once.
+        if (!_retry) {
+          _baseCache = null;
+          return module.exports(type, tmdbId, season, episode, true);
+        }
+        return [];
+      }
 
       // De-duplicate by href.
       const seen = new Set();
@@ -499,6 +510,10 @@
       const item = await fetchText(itemUrl, base + "/");
       if (!item.ok || !item.text) {
         console.log("[" + PROVIDER + "] detail fetch failed: " + item.status);
+        if (!_retry) {
+          _baseCache = null;
+          return module.exports(type, tmdbId, season, episode, true);
+        }
         return [];
       }
 
@@ -506,6 +521,10 @@
       const playerPath = extractPlayerPath(item.text);
       if (!playerPath) {
         console.log("[" + PROVIDER + "] no player iframe found");
+        if (!_retry) {
+          _baseCache = null;
+          return module.exports(type, tmdbId, season, episode, true);
+        }
         return [];
       }
       const playerUrl = /^https?:/i.test(playerPath) ? playerPath : base + playerPath;
@@ -516,6 +535,10 @@
       const player = await fetchText(playerUrl, item.url || itemUrl);
       if (!player.ok || !player.text) {
         console.log("[" + PROVIDER + "] player fetch failed: " + player.status);
+        if (!_retry) {
+          _baseCache = null;
+          return module.exports(type, tmdbId, season, episode, true);
+        }
         return [];
       }
 
