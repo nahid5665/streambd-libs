@@ -1,392 +1,502 @@
 /**
- * MovieLinkBD Addon for StreamBD IPA
- * Target: https://gh7uky.movielinkbd.at/ (with auto-mirrors movielinkbd.tv / movielinkbd.one)
- * Supports Movies & TV Series with HLS Master Playlists & Direct High-Speed MP4 Streams.
+ * MovieLinkBD addon for StreamBD
+ * ---------------------------------------------------------------------------
+ * Site        : https://movielinkbd.com  (official hub; links to the current
+ *               rotating mirror, e.g. https://<random>.movielinkbd.cx)
+ * Player      : /p/<token>  ->  window.__PD2 = { master, episodes[], ... }
+ * Media       : HLS master on  https://mlbd-hls.edge-s2k9v7.workers.dev/m/<tok>
+ *               direct MP4 on   https://fsl-cdn.movielinkbdcdn1.workers.dev/p/<tok>
+ *
+ * Flow: TMDB -> title/year -> site search -> detail page -> player iframe
+ *       -> __PD2 config -> pick season/episode -> HLS master + direct MP4.
+ *
+ * Contract:
+ *   module.exports = async function (type, tmdbId, season, episode)
+ *   returns [{ url, quality, provider, type, headers }]
+ *
+ * Notes:
+ *  - The worker URLs are token-signed and work without cookies; they do not
+ *    need a Referer, but we send one anyway for parity with the site.
+ *  - The site host rotates. We re-discover it from the movielinkbd.com hub on
+ *    every cold start (cached for the process lifetime).
+ *  - HLS is fMP4 with byte-range segments served as image/jpeg by design.
+ *    Any normal HLS player (hls.js / ExoPlayer / VLC) handles it.
  */
 
-module.exports = async function(type, tmdbId, season, episode) {
-    const tmdbApiKey = "b911e74a3d17f8b87b908346ee2881ab";
-    const primaryBase = "https://gh7uky.movielinkbd.at";
-    const fallbackBases = ["https://movielinkbd.tv", "https://movielinkbd.one"];
-    const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-    const providerName = "MovieLinkBD";
+(function () {
+  "use strict";
 
-    const defaultHeaders = {
-        "User-Agent": userAgent,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+  const TMDB_KEY = "b911e74a3d17f8b87b908346ee2881ab";
+  const UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  const HUB = "https://movielinkbd.com/";
+  const PROVIDER = "MovieLinkBD";
+
+  // Last-resort hosts if the hub is unreachable. The .cx host is discovered
+  // dynamically in normal operation; these are only a safety net.
+  const FALLBACK_BASES = [
+    "https://movielinkbd.tv",
+    "https://movielinkbd.one",
+    "https://ynvvwh.movielinkbd.cx", // last known mirror; rotates over time
+  ];
+
+  let _baseCache = null;
+
+  // ------------------------------------------------------------------ utils
+
+  async function fetchText(url, referer, extraHeaders) {
+    const headers = {
+      "User-Agent": UA,
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
     };
+    if (referer) headers.Referer = referer;
+    if (extraHeaders) Object.assign(headers, extraHeaders);
 
-    // Helper: LCG XOR Decryption for MovieLinkBD data-dl attributes
-    function decryptDataDl(b64, seedHex, rounds) {
-        try {
-            let x = parseInt(seedHex, 16) >>> 0;
-            for (let i = 0; i < rounds; i++) {
-                x = (Math.imul(x, 1103515245) + 12345) >>> 0;
-            }
-            let rawStr;
-            if (typeof atob === "function") {
-                rawStr = atob(b64);
-            } else if (typeof Buffer !== "undefined") {
-                rawStr = Buffer.from(b64, "base64").toString("binary");
-            } else {
-                return "";
-            }
-            let out = "";
-            for (let j = 0; j < rawStr.length; j++) {
-                x = (Math.imul(x, 1103515245) + 12345) >>> 0;
-                out += String.fromCharCode(rawStr.charCodeAt(j) ^ ((x >>> 16) & 255));
-            }
-            return out;
-        } catch (e) {
-            return "";
-        }
-    }
-
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 20000) : null;
     try {
-        console.log(`[${providerName}] Resolving ${type} tmdbId=${tmdbId} S=${season} E=${episode}`);
-
-        // 1. Fetch TMDB Metadata
-        const tmdbType = type === "tv" ? "tv" : "movie";
-        const tmdbUrl = `https://api.themoviedb.org/3/${tmdbType}/${tmdbId}?api_key=${tmdbApiKey}&language=en-US`;
-        
-        let title = "";
-        let year = "";
-        try {
-            const tmdbRes = await fetch(tmdbUrl, { headers: { "User-Agent": userAgent } });
-            if (tmdbRes.ok) {
-                const tmdbData = await tmdbRes.json();
-                title = tmdbData.title || tmdbData.name || tmdbData.original_title || tmdbData.original_name || "";
-                const dateStr = tmdbData.release_date || tmdbData.first_air_date || "";
-                if (dateStr) {
-                    year = dateStr.split("-")[0];
-                }
-            }
-        } catch (e) {
-            console.error(`[${providerName}] TMDB fetch error:`, e.message);
-        }
-
-        if (!title) {
-            title = String(tmdbId);
-        }
-        console.log(`[${providerName}] Resolved title: "${title}" (${year})`);
-
-        // Clean title for search
-        const searchTitle = title
-            .replace(/[:\-_]/g, " ")
-            .replace(/\s+/g, " ")
-            .trim();
-
-        // 2. Search MovieLinkBD
-        let currentBase = primaryBase;
-        let searchHtml = "";
-        const allBases = [primaryBase, ...fallbackBases];
-
-        for (const b of allBases) {
-            try {
-                const sUrl = `${b}/search?q=${encodeURIComponent(searchTitle)}`;
-                const sRes = await fetch(sUrl, {
-                    headers: { ...defaultHeaders, "Referer": `${b}/` }
-                });
-                if (sRes.ok) {
-                    const txt = await sRes.text();
-                    if (txt && txt.length > 500) {
-                        searchHtml = txt;
-                        currentBase = b;
-                        break;
-                    }
-                }
-            } catch (_) {}
-        }
-
-        if (!searchHtml) {
-            console.error(`[${providerName}] Search returned empty response`);
-            return [];
-        }
-
-        // 3. Parse Movie Cards from Search Results
-        const cardRegex = /<div class="movie-card"[\s\S]*?href="(\/[^"]+)" class="title">([^<]+)<\/a>/gi;
-        let cardMatch;
-        const candidates = [];
-
-        while ((cardMatch = cardRegex.exec(searchHtml)) !== null) {
-            const href = cardMatch[1];
-            const cardTitle = cardMatch[2].trim();
-            candidates.push({ href, title: cardTitle });
-        }
-
-        if (candidates.length === 0) {
-            // Loose fallback search regex
-            const looseRegex = /<a[^>]+href="(\/(?:movie|series|drama)\/[^"]+)"[^>]*class="title"[^>]*>([^<]+)<\/a>/gi;
-            while ((cardMatch = looseRegex.exec(searchHtml)) !== null) {
-                candidates.push({ href: cardMatch[1], title: cardMatch[2].trim() });
-            }
-        }
-
-        console.log(`[${providerName}] Found ${candidates.length} search candidate(s)`);
-        if (candidates.length === 0) {
-            return [];
-        }
-
-        // Filter and score candidates
-        const cleanTarget = title.toLowerCase().replace(/[^a-z0-9]/g, "");
-        let bestCandidate = null;
-        let highestScore = -1;
-
-        for (const cand of candidates) {
-            const cLower = cand.title.toLowerCase();
-            const cClean = cLower.replace(/[^a-z0-9]/g, "");
-            let score = 0;
-
-            // Media type match
-            if (type === "movie") {
-                if (cand.href.includes("/movie/")) score += 30;
-                else if (cand.href.includes("/series/")) score -= 50;
-            } else if (type === "tv") {
-                if (cand.href.includes("/series/") || cand.href.includes("/drama/")) score += 30;
-                else if (cand.href.includes("/movie/")) score -= 50;
-            }
-
-            // Title exact or substring match
-            if (cClean === cleanTarget) {
-                score += 100;
-            } else if (cClean.includes(cleanTarget) || cleanTarget.includes(cClean)) {
-                score += 50;
-            }
-
-            // Year match
-            if (year && cLower.includes(year)) {
-                score += 20;
-            }
-
-            // Season match for TV
-            if (type === "tv" && season) {
-                const sPats = [
-                    new RegExp(`s0*${season}\\b`, "i"),
-                    new RegExp(`season\\s*0*${season}\\b`, "i")
-                ];
-                if (sPats.some(p => p.test(cLower))) {
-                    score += 40;
-                }
-            }
-
-            if (score > highestScore) {
-                highestScore = score;
-                bestCandidate = cand;
-            }
-        }
-
-        if (!bestCandidate) {
-            bestCandidate = candidates[0];
-        }
-
-        console.log(`[${providerName}] Best match: "${bestCandidate.title}" (${bestCandidate.href}) score=${highestScore}`);
-
-        // 4. Fetch Movie / Series Details Page
-        const itemUrl = bestCandidate.href.startsWith("http")
-            ? bestCandidate.href
-            : `${currentBase}${bestCandidate.href}`;
-
-        const itemRes = await fetch(itemUrl, {
-            headers: { ...defaultHeaders, "Referer": `${currentBase}/` }
-        });
-        if (!itemRes.ok) {
-            console.error(`[${providerName}] Failed to fetch item page: ${itemRes.status}`);
-            return [];
-        }
-
-        const itemHtml = await itemRes.text();
-        const streams = [];
-
-        // 5. Look for Player Iframe (/p/...)
-        let playerPath = null;
-        const iframeMatch = itemHtml.match(/<iframe[^>]*\bid=["']mlbdHdFrame["'][^>]*src=["']([^"']+)["']/i) ||
-                           itemHtml.match(/<iframe[^>]*src=["'](\/p\/[^"']+)["']/i);
-        if (iframeMatch && iframeMatch[1]) {
-            playerPath = iframeMatch[1];
-        }
-
-        if (playerPath) {
-            const playerUrl = playerPath.startsWith("http") ? playerPath : `${currentBase}${playerPath}`;
-            console.log(`[${providerName}] Found player iframe: ${playerUrl}`);
-
-            try {
-                const pRes = await fetch(playerUrl, {
-                    headers: { ...defaultHeaders, "Referer": itemUrl }
-                });
-                if (pRes.ok) {
-                    const pHtml = await pRes.text();
-                    const pd2Match = pHtml.match(/window\.__PD2\s*=\s*(\{[\s\S]*?\});/);
-                    if (pd2Match && pd2Match[1]) {
-                        const pd2 = JSON.parse(pd2Match[1]);
-                        const origin = new URL(currentBase).origin;
-
-                        if (type === "movie") {
-                            // Master HLS Stream
-                            if (pd2.master) {
-                                streams.push({
-                                    url: pd2.master,
-                                    quality: "1080p Full HD",
-                                    provider: `${providerName} (HLS Master)`,
-                                    type: "hls",
-                                    headers: {
-                                        "User-Agent": userAgent,
-                                        "Referer": playerUrl,
-                                        "Origin": origin
-                                    }
-                                });
-                            }
-                            // Direct MP4 Stream
-                            if (pd2.episodes && pd2.episodes.length > 0 && pd2.episodes[0].mp4) {
-                                streams.push({
-                                    url: pd2.episodes[0].mp4,
-                                    quality: "1080p Direct MP4",
-                                    provider: `${providerName} (Fast Direct)`,
-                                    type: "direct",
-                                    headers: {
-                                        "User-Agent": userAgent,
-                                        "Referer": playerUrl,
-                                        "Origin": origin
-                                    }
-                                });
-                            }
-                        } else {
-                            // TV Series Episode matching
-                            const episodesList = Array.isArray(pd2.episodes) ? pd2.episodes : [];
-                            const targetSeason = parseInt(season || 1, 10);
-                            const targetEpisode = parseInt(episode || 1, 10);
-
-                            let matchedEp = episodesList.find(e => 
-                                (e.season === targetSeason || e.s === targetSeason) &&
-                                (e.number === targetEpisode || e.ep === targetEpisode || e.episode === targetEpisode)
-                            );
-
-                            if (!matchedEp && episodesList.length > 0) {
-                                const idx = targetEpisode - 1;
-                                if (idx >= 0 && idx < episodesList.length) {
-                                    matchedEp = episodesList[idx];
-                                }
-                            }
-
-                            if (matchedEp) {
-                                if (matchedEp.master) {
-                                    streams.push({
-                                        url: matchedEp.master,
-                                        quality: "1080p HD",
-                                        provider: `${providerName} (S${targetSeason}E${targetEpisode} HLS)`,
-                                        type: "hls",
-                                        headers: {
-                                            "User-Agent": userAgent,
-                                            "Referer": playerUrl,
-                                            "Origin": origin
-                                        }
-                                    });
-                                }
-                                if (matchedEp.mp4) {
-                                    streams.push({
-                                        url: matchedEp.mp4,
-                                        quality: "1080p Direct MP4",
-                                        provider: `${providerName} (S${targetSeason}E${targetEpisode} MP4)`,
-                                        type: "direct",
-                                        headers: {
-                                            "User-Agent": userAgent,
-                                            "Referer": playerUrl,
-                                            "Origin": origin
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (err) {
-                console.error(`[${providerName}] Player parsing error:`, err.message);
-            }
-        }
-
-        // 6. Fallback: Parse Episode Cards (.ep-card) with Decrypted Download Links
-        if (streams.length === 0 && type === "tv") {
-            console.log(`[${providerName}] Checking episode cards fallback...`);
-            const targetSeason = parseInt(season || 1, 10);
-            const targetEpisode = parseInt(episode || 1, 10);
-
-            // Match card by data-season-number and data-episode-number or data-ep
-            const epCardRegex = new RegExp(
-                `<div[^>]*class=["'][^"']*ep-card[^"']*["'][^>]*data-season-number=["']${targetSeason}["'][^>]*data-episode-number=["']${targetEpisode}["'][^>]*>([\\s\\S]*?)<\\/div>\\s*<\\/div>\\s*<\\/div>`,
-                "i"
-            );
-            const fallbackEpRegex = new RegExp(
-                `<div[^>]*class=["'][^"']*ep-card[^"']*["'][^>]*data-ep=["'][^"']*s0*${targetSeason}e0*${targetEpisode}[^"']*["'][^>]*>([\\s\\S]*?)<\\/div>\\s*<\\/div>\\s*<\\/div>`,
-                "i"
-            );
-
-            let epMatch = itemHtml.match(epCardRegex) || itemHtml.match(fallbackEpRegex);
-            let epSnippet = epMatch ? epMatch[0] : "";
-
-            if (!epSnippet) {
-                // If specific card not isolated, search for any data-dl in the page
-                const allDl = /data-dl=["']([^"']+)["'][^>]*data-ds=["']([^"']*)["'][^>]*data-dr=["'](\d+)["']/i;
-                epMatch = itemHtml.match(allDl);
-                if (epMatch) {
-                    epSnippet = epMatch[0];
-                }
-            }
-
-            if (epSnippet) {
-                const dlMatch = epSnippet.match(/data-dl=["']([^"']+)["']/i);
-                const dsMatch = epSnippet.match(/data-ds=["']([^"']*)["']/i);
-                const drMatch = epSnippet.match(/data-dr=["'](\d+)["']/i);
-
-                if (dlMatch && dlMatch[1]) {
-                    const ds = dsMatch ? dsMatch[1] : "";
-                    const dr = drMatch ? parseInt(drMatch[1], 10) : 0;
-                    const filePath = decryptDataDl(dlMatch[1], ds, dr);
-
-                    if (filePath && filePath.startsWith("/file/")) {
-                        const fileGatewayUrl = `${currentBase}${filePath}`;
-                        try {
-                            const fRes = await fetch(fileGatewayUrl, {
-                                headers: { ...defaultHeaders, "Referer": itemUrl }
-                            });
-                            if (fRes.ok) {
-                                const fHtml = await fRes.text();
-                                // Look for FSL direct gateway link
-                                const fslMatch = fHtml.match(/href=["'](\/file\/[^"']+)["'][^>]*>[\s\S]*?(?:FSL|Fastest)/i);
-                                if (fslMatch && fslMatch[1]) {
-                                    const fslUrl = `${currentBase}${fslMatch[1]}`;
-                                    const fslRes = await fetch(fslUrl, {
-                                        headers: { ...defaultHeaders, "Referer": fileGatewayUrl }
-                                    });
-                                    if (fslRes.ok) {
-                                        const fslHtml = await fslRes.text();
-                                        const streamMatch = fslHtml.match(/href=["'](https?:\/\/fsl\.movielink\.tv\/d\/[^"']+)["']/i);
-                                        if (streamMatch && streamMatch[1]) {
-                                            streams.push({
-                                                url: streamMatch[1],
-                                                quality: "720p HD",
-                                                provider: `${providerName} (S${targetSeason}E${targetEpisode} Direct)`,
-                                                type: "direct",
-                                                headers: {
-                                                    "User-Agent": userAgent,
-                                                    "Referer": `${currentBase}/`
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (err) {
-                            console.error(`[${providerName}] Episode card resolve error:`, err.message);
-                        }
-                    }
-                }
-            }
-        }
-
-        console.log(`[${providerName}] Successfully returned ${streams.length} stream source(s)`);
-        return streams;
-
-    } catch (err) {
-        console.error(`[${providerName}] Fatal error:`, err);
-        return [];
+      const res = await fetch(url, {
+        headers: headers,
+        redirect: "follow",
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const text = await res.text();
+      return { ok: res.ok, status: res.status, text: text, url: res.url || url, headers: res.headers };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-};
+  }
+
+  function norm(s) {
+    return String(s || "")
+      .toLowerCase()
+      .replace(/&/g, " and ")
+      .replace(/[\u2010-\u2015]/g, "-")
+      .replace(/[^a-z0-9]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function yearOf(s) {
+    const m = String(s || "").match(/\b(19|20)\d{2}\b/);
+    return m ? parseInt(m[0], 10) : 0;
+  }
+
+  function toInt(v, d) {
+    const n = parseInt(String(v), 10);
+    return isFinite(n) && n > 0 ? n : d;
+  }
+
+  async function listTvBases() {
+    const seen = new Set();
+    const out = [];
+    function add(u) {
+      if (!u) return;
+      u = u.replace(/\/+$/, "");
+      if (seen.has(u)) return;
+      seen.add(u);
+      out.push(u);
+    }
+    try {
+      const hub = await fetchText(HUB);
+      if (hub.ok && hub.text) {
+        const re = /https?:\/\/[a-z0-9-]+\.movielinkbd\.(?:cx|at|tv|de|work|shop|app)\b/gi;
+        let m;
+        while ((m = re.exec(hub.text)) !== null) {
+          if (!/^https?:\/\/www\./i.test(m[0])) add(m[0]);
+        }
+      }
+    } catch (_) {}
+    if (typeof process !== "undefined" && process.env && process.env.MLBD_BASE) {
+      add(process.env.MLBD_BASE);
+    }
+    for (const b of FALLBACK_BASES) add(b);
+    return out;
+  }
+
+  async function resolveBase() {
+    if (_baseCache) return _baseCache;
+
+    const candidates = await listTvBases();
+    for (const base of candidates) {
+      try {
+        const probe = await fetchText(base + "/search?q=the", base + "/");
+        if (
+          probe.ok &&
+          probe.text &&
+          (/movie-card/i.test(probe.text) || /class\s*=\s*["'][^"']*\btitle\b/i.test(probe.text))
+        ) {
+          _baseCache = base;
+          return base;
+        }
+      } catch (_) {}
+    }
+    // Nothing verified; try the first candidate anyway (may still work).
+    _baseCache = candidates[0] || FALLBACK_BASES[0];
+    return _baseCache;
+  }
+
+  // ------------------------------------------------------------------ TMDB
+
+  async function tmdbMeta(type, tmdbId) {
+    const kind = String(type).toLowerCase() === "movie" ? "movie" : "tv";
+    const url =
+      "https://api.themoviedb.org/3/" + kind + "/" + encodeURIComponent(tmdbId) +
+      "?api_key=" + TMDB_KEY + "&language=en-US";
+    try {
+      const r = await fetchText(url);
+      if (!r.ok) return null;
+      const j = JSON.parse(r.text);
+      const title = j.title || j.name || j.original_title || j.original_name || "";
+      const original = j.original_title || j.original_name || "";
+      const date = j.release_date || j.first_air_date || "";
+      return {
+        kind: kind,
+        title: title,
+        original: original,
+        year: date ? parseInt(String(date).slice(0, 4), 10) : 0,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ------------------------------------------------------------------ search
+
+  function parseCards(html) {
+    const cards = [];
+    const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      const attrs = m[1];
+      if (!/class\s*=\s*["'][^"']*\btitle\b/i.test(attrs)) continue;
+      const hrefM = attrs.match(/href\s*=\s*["']([^"']+)["']/i);
+      if (!hrefM) continue;
+      const href = hrefM[1];
+      if (!/^\/(movie|series|drama|anime|tv|show)\//i.test(href)) continue;
+      const text = m[2].replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      cards.push({ href: href, title: text });
+    }
+    return cards;
+  }
+
+  function isSeriesHref(href) {
+    return /^\/(series|drama|anime|tv|show)\//i.test(href);
+  }
+
+  function scoreCard(card, want, type, year, season) {
+    const t = norm(card.title);
+    const w = norm(want);
+    let score = 0;
+
+    const series = isSeriesHref(card.href);
+    if (String(type).toLowerCase() === "movie") {
+      score += series ? -60 : 40;
+    } else {
+      score += series ? 40 : -60;
+    }
+
+    if (t === w) score += 120;
+    else if (w && (t.indexOf(w) !== -1 || w.indexOf(t) !== -1)) score += 55;
+    else {
+      const wt = w.split(" ").filter(Boolean);
+      const tt = new Set(t.split(" ").filter(Boolean));
+      let hit = 0;
+      for (const x of wt) if (tt.has(x)) hit++;
+      if (wt.length) score += Math.round((hit / wt.length) * 45);
+    }
+
+    if (year) {
+      const y = yearOf(card.title);
+      if (y === year) score += 25;
+      else if (y && Math.abs(y - year) === 1) score += 8;
+    }
+
+    if (String(type).toLowerCase() !== "movie" && season) {
+      const s = toInt(season, 1);
+      const reS = new RegExp("(?:s0?" + s + "\\b|season\\s*0?" + s + "\\b)", "i");
+      const reOther = /s0?([0-9]{1,2})\b/i;
+      if (reS.test(card.title)) score += 45;
+      else {
+        const om = card.title.match(reOther);
+        if (om && toInt(om[1], 0) && toInt(om[1], 0) !== s) score -= 35;
+      }
+    }
+    return score;
+  }
+
+  async function searchSite(base, query) {
+    const urls = [
+      base + "/search?q=" + encodeURIComponent(query),
+      base + "/?s=" + encodeURIComponent(query),
+    ];
+    let all = [];
+    for (const u of urls) {
+      try {
+        const r = await fetchText(u, base + "/");
+        if (r.ok && r.text) {
+          const cards = parseCards(r.text);
+          if (cards.length) {
+            all = all.concat(cards);
+          }
+        }
+      } catch (_) {}
+      if (all.length) break;
+    }
+    return all;
+  }
+
+  // ------------------------------------------------------------------ player
+
+  function extractPlayerPath(html) {
+    let m =
+      html.match(/<iframe[^>]*\bid\s*=\s*["']mlbdHdFrame["'][^>]*\bsrc\s*=\s*["']([^"']+)["']/i) ||
+      html.match(/<iframe[^>]*\bsrc\s*=\s*["']([^"']*\/p\/[^"']+)["']/i);
+    if (m && m[1]) return m[1];
+    m = html.match(/["'](\/p\/[A-Za-z0-9_-]{12,})["']/);
+    return m ? m[1] : null;
+  }
+
+  function parsePd2(html) {
+    const m = html.match(/window\.__PD2\s*=\s*(\{[\s\S]*?\});?\s*<\/script>/);
+    if (!m) return null;
+    try {
+      return JSON.parse(m[1]);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function episodeLabelSeason(ep) {
+    const s = ep.season != null ? ep.season : ep.s;
+    if (s != null && s !== "") return toInt(s, 0) || null;
+    const m = String(ep.label || "").match(/\bS(\d{1,2})/i);
+    return m ? toInt(m[1], 0) || null : null;
+  }
+
+  function episodeNumber(ep) {
+    const n = ep.number != null ? ep.number : ep.ep != null ? ep.ep : ep.episode;
+    if (n != null && n !== "") return toInt(n, 0) || null;
+    const m = String(ep.label || "").match(/\bE(\d{1,3})\b/i);
+    return m ? toInt(m[1], 0) || null : null;
+  }
+
+  function pickEpisode(eps, season, episode) {
+    if (!Array.isArray(eps) || !eps.length) return null;
+    const wantS = toInt(season, 1);
+    const wantE = toInt(episode, 1);
+
+    let hit = eps.find(function (e) {
+      return episodeNumber(e) === wantE && episodeLabelSeason(e) === wantS;
+    });
+    if (hit) return hit;
+
+    // Configs are usually scoped to one season already.
+    hit = eps.find(function (e) { return episodeNumber(e) === wantE; });
+    if (hit) return hit;
+
+    const idx = wantE - 1;
+    if (idx >= 0 && idx < eps.length) return eps[idx];
+    return eps[0];
+  }
+
+  // A token can point at a deleted file; the gateway then answers 403 with an
+  // HTML "FILE DELETED!" page. HLS may still work in that case, so only the
+  // direct MP4 gets a cheap range probe.
+  async function probeMp4(url) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 8000) : null;
+    try {
+      const r = await fetch(url, {
+        headers: { "User-Agent": UA, Accept: "*/*", Range: "bytes=0-0" },
+        redirect: "follow",
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const ct = String(r.headers.get("content-type") || "").toLowerCase();
+      return (r.status === 200 || r.status === 206) && ct.indexOf("text/html") === -1;
+    } catch (_) {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function qualityOfMaster(masterUrl) {
+    try {
+      const r = await fetchText(masterUrl);
+      if (!r.ok) return "";
+      const heights = [];
+      const re = /RESOLUTION=(\d+)x(\d+)/gi;
+      let m;
+      while ((m = re.exec(r.text)) !== null) heights.push(parseInt(m[2], 10));
+      if (!heights.length) return "";
+      const best = Math.max.apply(null, heights);
+      if (best >= 2160) return "2160p";
+      if (best >= 1440) return "1440p";
+      if (best >= 1080) return "1080p";
+      if (best >= 720) return "720p";
+      if (best >= 480) return "480p";
+      return best + "p";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  // ------------------------------------------------------------------ main
+
+  module.exports = async function (type, tmdbId, season, episode) {
+    const isMovie = String(type).toLowerCase() === "movie";
+    try {
+      console.log("[" + PROVIDER + "] resolving " + type + " tmdb=" + tmdbId + " S=" + season + " E=" + episode);
+
+      const meta = await tmdbMeta(type, tmdbId);
+      if (!meta || !meta.title) {
+        console.log("[" + PROVIDER + "] TMDB metadata unavailable, aborting");
+        return [];
+      }
+      const title = meta.title;
+      const year = meta.year;
+      console.log("[" + PROVIDER + "] title: " + title + " (" + year + ")");
+
+      const base = await resolveBase();
+      console.log("[" + PROVIDER + "] base: " + base);
+
+      // Search by title, then original title if needed.
+      const queries = [];
+      const t1 = title.replace(/[:\u2013\u2014]/g, " ").replace(/\s+/g, " ").trim();
+      if (t1) queries.push(t1);
+      if (meta && meta.original && norm(meta.original) !== norm(title)) queries.push(meta.original);
+
+      let candidates = [];
+      for (const q of queries) {
+        candidates = await searchSite(base, q);
+        if (candidates.length) break;
+      }
+      console.log("[" + PROVIDER + "] candidates: " + candidates.length);
+      if (!candidates.length) return [];
+
+      // De-duplicate by href.
+      const seen = new Set();
+      candidates = candidates.filter(function (c) {
+        if (seen.has(c.href)) return false;
+        seen.add(c.href);
+        return true;
+      });
+
+      let best = null;
+      let bestScore = -Infinity;
+      for (const c of candidates) {
+        const s = scoreCard(c, title, type, year, season);
+        if (s > bestScore) {
+          bestScore = s;
+          best = c;
+        }
+      }
+      if (!best) return [];
+
+      // Guard against "no results" pages that echo the whole catalogue: the
+      // winning card must actually share most of the requested title words.
+      const wantTokens = norm(title).split(" ").filter(Boolean);
+      const bestTokens = new Set(norm(best.title).split(" ").filter(Boolean));
+      let hits = 0;
+      for (const w of wantTokens) if (bestTokens.has(w)) hits++;
+      const relevance = wantTokens.length ? hits / wantTokens.length : 0;
+      if (bestScore < 40 || (relevance < 0.5 && bestScore < 100)) {
+        console.log("[" + PROVIDER + "] no relevant match (relevance=" + relevance.toFixed(2) + ")");
+        return [];
+      }
+
+      console.log("[" + PROVIDER + "] best: " + best.title + " " + best.href + " score=" + bestScore);
+
+      // Detail page.
+      const itemUrl = /^https?:/i.test(best.href) ? best.href : base + best.href;
+      const item = await fetchText(itemUrl, base + "/");
+      if (!item.ok || !item.text) {
+        console.log("[" + PROVIDER + "] detail fetch failed: " + item.status);
+        return [];
+      }
+
+      // Player iframe.
+      const playerPath = extractPlayerPath(item.text);
+      if (!playerPath) {
+        console.log("[" + PROVIDER + "] no player iframe found");
+        return [];
+      }
+      const playerUrl = /^https?:/i.test(playerPath) ? playerPath : base + playerPath;
+      const origin = (function () {
+        try { return new URL(base).origin; } catch (_) { return base; }
+      })();
+
+      const player = await fetchText(playerUrl, item.url || itemUrl);
+      if (!player.ok || !player.text) {
+        console.log("[" + PROVIDER + "] player fetch failed: " + player.status);
+        return [];
+      }
+
+      const cfg = parsePd2(player.text);
+      if (!cfg) {
+        console.log("[" + PROVIDER + "] __PD2 config not found");
+        return [];
+      }
+      if (cfg.notready) {
+        console.log("[" + PROVIDER + "] content marked not ready");
+        return [];
+      }
+
+      const streams = [];
+      const seenUrls = new Set();
+      function push(url, quality, label, kind) {
+        if (!url || seenUrls.has(url)) return;
+        seenUrls.add(url);
+        streams.push({
+          url: url,
+          quality: quality,
+          provider: PROVIDER + " (" + label + ")",
+          type: kind,
+          headers: {
+            "User-Agent": UA,
+            Referer: playerUrl,
+            Origin: origin,
+          },
+        });
+      }
+
+      let chosen = null;
+      const eps = Array.isArray(cfg.episodes) ? cfg.episodes : [];
+
+      if (isMovie) {
+        chosen = eps[0] || null;
+      } else {
+        chosen = pickEpisode(eps, season, episode);
+        if (chosen) {
+          const n = episodeNumber(chosen);
+          const s = episodeLabelSeason(chosen);
+          console.log("[" + PROVIDER + "] episode: " + (chosen.label || "") + " S=" + s + " E=" + n);
+        }
+      }
+
+      const master = (chosen && chosen.master) || cfg.master || "";
+      const mp4 = (chosen && chosen.mp4) || cfg.mp4 || "";
+
+      const q = master ? await qualityOfMaster(master) : "";
+      const hlsQuality = q ? q + " HLS" : "Auto HLS";
+      const mp4Quality = q ? q + " MP4" : "Direct MP4";
+
+      if (master) push(master, hlsQuality, isMovie ? "HLS" : "Episode HLS", "hls");
+      if (mp4 && (await probeMp4(mp4))) {
+        push(mp4, mp4Quality, isMovie ? "Direct MP4" : "Episode MP4", "direct");
+      } else if (mp4) {
+        console.log("[" + PROVIDER + "] direct MP4 is dead, skipped");
+      }
+
+      console.log("[" + PROVIDER + "] streams: " + streams.length);
+      return streams;
+    } catch (e) {
+      console.log("[" + PROVIDER + "] fatal: " + (e && e.message ? e.message : e));
+      return [];
+    }
+  };
+})();
