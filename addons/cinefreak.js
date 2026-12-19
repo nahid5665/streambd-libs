@@ -666,12 +666,15 @@
     return m ? parseInt(m[1], 10) : 0;
   }
 
-  // dataset -> the play entry (sources key like "m" / "e0_0") for this title.
-  function pickEpisodeEntry(dataset, isMovie, season, episode) {
-    if (!dataset) return null;
-    if (isMovie) return { sources: typeof dataset.sources === "string" ? dataset.sources : "m", label: "Movie" };
+  // dataset -> play entries for this episode, most specific first.
+  // Single-episode entries ("01", k:"e") come before combo packs ("01-05",
+  // k:"p"): on combo season pages the single entries carry the DIRECT keys
+  // (e.g. "ssb-78" -> streambox.one/e/...), while packs use "e0_0" keys.
+  function episodeEntries(dataset, isMovie, season, episode) {
+    if (!dataset) return [];
+    if (isMovie) return [{ sources: typeof dataset.sources === "string" ? dataset.sources : "m", label: "Movie" }];
     const seasons = Array.isArray(dataset.seasons) ? dataset.seasons : [];
-    if (!seasons.length) return null;
+    if (!seasons.length) return [];
     const wantS = toInt(season, 1);
     const wantE = toInt(episode, 1);
     let seasonObj = null;
@@ -683,22 +686,47 @@
     }
     if (!seasonObj) seasonObj = seasons[wantS - 1] || seasons[0];
     const eps = Array.isArray(seasonObj.episodes) ? seasonObj.episodes : [];
-    if (!eps.length) return null;
+    if (!eps.length) return [];
+    const out = [];
+    function push(e) {
+      if (e && out.indexOf(e) === -1) out.push(e);
+    }
+    // 1) exact single-episode entry (ep_num is a plain number, not a range)
+    for (const e of eps) {
+      const raw = String(e.ep_num != null ? e.ep_num : e.label || "");
+      if (!/[-\u2013\u2014]/.test(raw)) {
+        const r = parseEpRange(raw);
+        if (r && r.start === wantE) push(e);
+      }
+    }
+    // 2) combo pack covering the episode
+    for (const e of eps) {
+      const raw = String(e.ep_num != null ? e.ep_num : e.label || "");
+      if (/[-\u2013\u2014]/.test(raw)) {
+        const r = parseEpRange(raw);
+        if (r && wantE >= r.start && wantE <= r.end) push(e);
+      }
+    }
+    // 3) any entry whose number starts at the episode, then the nearest previous one
     for (const e of eps) {
       const r = parseEpRange(e.ep_num != null ? e.ep_num : e.label);
-      if (r && wantE >= r.start && wantE <= r.end) return e;
+      if (r && r.start === wantE) push(e);
     }
-    for (const e of eps) {
-      const r = parseEpRange(e.ep_num != null ? e.ep_num : e.label);
-      if (r && r.start === wantE) return e;
+    if (!out.length) {
+      let k = 0;
+      for (const e of eps) {
+        const r = parseEpRange(e.ep_num != null ? e.ep_num : e.label);
+        if (r && r.start > wantE) break;
+        k++;
+      }
+      push(eps[Math.min(Math.max(k - 1, 0), eps.length - 1)] || eps[0]);
     }
-    let k = 0;
-    for (const e of eps) {
-      const r = parseEpRange(e.ep_num != null ? e.ep_num : e.label);
-      if (r && r.start > wantE) break;
-      k++;
-    }
-    return eps[Math.min(Math.max(k - 1, 0), eps.length - 1)] || eps[0];
+    return out;
+  }
+
+  function pickEpisodeEntry(dataset, isMovie, season, episode) {
+    const list = episodeEntries(dataset, isMovie, season, episode);
+    return list.length ? list[0] : null;
   }
 
   function qualityFromLabel(s) {
@@ -996,9 +1024,34 @@
       const playApi = parseJsString(html, "PLAY_API");
       const playSiteKey = parseJsString(html, "TS_SITE_KEY") || PLAY_TS_SITEKEY;
 
-      const entry = pickEpisodeEntry(dataset, isMovie, season, episode);
-      const epKey = isMovie ? (entry && entry.sources) || "m" : (entry && entry.sources) || "";
-      if (epKey) log("episode key: " + epKey + (entry && entry.ep_num ? " (" + entry.ep_num + ")" : ""));
+      const entries = episodeEntries(dataset, isMovie, season, episode);
+      const keys = [];
+      for (const e of entries) {
+        if (e && typeof e.sources === "string" && e.sources && keys.indexOf(e.sources) === -1) keys.push(e.sources);
+      }
+      if (!keys.length) keys.push(isMovie ? "m" : "");
+      const epKey = keys[0] || "";
+      // DIRECT keys can be the single-episode "ssb-*" keys (StreamBox) or the
+      // pack "e0_0" keys: pick whichever candidate is present in DIRECT.
+      let directKey = "";
+      for (const k of keys) {
+        if (k && Object.prototype.hasOwnProperty.call(direct, k) && direct[k]) {
+          directKey = k;
+          break;
+        }
+      }
+      // play API convention: "m" for movies, "e<season>_<episode>" style keys.
+      let playKey = "";
+      for (const k of keys) {
+        if (k === "m" || /^e\d+_\d+$/i.test(k)) {
+          playKey = k;
+          break;
+        }
+      }
+      if (!playKey) playKey = epKey;
+      if (keys.length) {
+        log("episode key(s): " + keys.join(", ") + (entries[0] && entries[0].ep_num ? " (" + entries[0].ep_num + ")" : ""));
+      }
 
       const streams = [];
       const seen = {};
@@ -1015,10 +1068,10 @@
       }
 
       // 1) DIRECT map (StreamBox / hub share link) - no Turnstile needed.
-      if (epKey && Object.prototype.hasOwnProperty.call(direct, epKey) && direct[epKey]) {
-        log("DIRECT source: " + String(direct[epKey]).slice(0, 80));
+      if (directKey) {
+        log("DIRECT source [" + directKey + "]: " + String(direct[directKey]).slice(0, 80));
         try {
-          const list = await resolvePlayerUrl(direct[epKey], postUrl);
+          const list = await resolvePlayerUrl(direct[directKey], postUrl);
           for (const s of list) add(s);
         } catch (e) {
           log("DIRECT resolve error: " + ((e && e.message) || e));
@@ -1026,7 +1079,7 @@
       }
 
       // 2) CineFreak play API (needs a Turnstile token for its sitekey).
-      if (!streams.length && playApi && epKey) {
+      if (!streams.length && playApi && playKey) {
         const token = await getTurnstileToken("play", "", postUrl, playSiteKey);
         if (token) {
           const origin = originOf(postUrl);
@@ -1036,7 +1089,7 @@
             origin: origin,
             headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
             body:
-              "op=play&ep=" + encodeURIComponent(epKey) +
+              "op=play&ep=" + encodeURIComponent(playKey) +
               "&ts=" + encodeURIComponent(token),
           });
           if (pj.json && pj.json.state === "ready" && pj.json.url) {
