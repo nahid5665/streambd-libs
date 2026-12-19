@@ -62,7 +62,7 @@
   {
     "id": "cinefreak",
     "name": "CineFreak",
-    "url": "https://myselfhridoy.github.io/streambd-libs/addons/cinefreak.js",
+    "url": "https://cdn.jsdelivr.net/gh/nahid5665/streambd-libs@main/addons/cinefreak.js",
     "enabled": true
   },
   {
